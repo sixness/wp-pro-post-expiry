@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       WP Pro Post Expiry
  * Description:       Give posts an expiry date & time (edit screen, list column and Quick Edit). When a post expires it is switched to Draft, Private, moved to Trash, or moved into a chosen category — optionally together with all its WPML translations. Can redirect visitors from expired posts to a page of your choice and adds a "post-expired" body class. Includes a live countdown ([wppe_countdown] shortcode or automatic).
- * Version:           1.5.0
+ * Version:           1.6.0
  * Last Updated:      2026-11-23
  * Requires at least: 6.0
  * Requires PHP:      7.4
@@ -17,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WPPE_VERSION', '1.5.0' );
+define( 'WPPE_VERSION', '1.6.0' );
 define( 'WPPE_GITHUB_REPO', 'sixness/wp-pro-post-expiry' );
 define( 'WPPE_UPDATED', '2026-11-23' );
 define( 'WPPE_OPTION', 'wppe_settings' );
@@ -60,6 +60,7 @@ function wppe_defaults() {
 		'action'     => $term ? 'category' : 'draft',
 		'category'   => $term,
 		'cd_auto'    => 'none',
+		'cat_hide'   => 'yes',
 		'cd_label'   => 'Offer ends in',
 		'cd_expired' => 'This offer has expired',
 	);
@@ -183,7 +184,8 @@ function wppe_action_description() {
 		case 'category':
 			$term = get_term( (int) $s['category'], 'category' );
 			$name = ( $term && ! is_wp_error( $term ) ) ? '"' . $term->name . '"' : 'the chosen category';
-			return 'When this time passes, this post' . $sync . ' will have all its categories removed and be placed in ' . $name . '.';
+			$hide = 'yes' === $s['cat_hide'] ? ' It stays reachable by its link but no longer appears in post lists, sliders or feeds.' : '';
+			return 'When this time passes, this post' . $sync . ' will have all its categories removed and be placed in ' . $name . '.' . $hide;
 		default:
 			return 'When this time passes, this post' . $sync . ' will be switched to Draft.';
 	}
@@ -674,6 +676,179 @@ JS
 }
 
 /* ===========================================================================
+ * "Move to category": keep expired posts out of lists, sliders and feeds
+ * (they stay reachable by their own link)
+ * ======================================================================== */
+
+/** IDs of the expiry category in every WPML language, or array() when hiding is off. */
+function wppe_hidden_category_ids() {
+	static $ids = null;
+	if ( null !== $ids ) {
+		return $ids;
+	}
+	$ids = array();
+	$s   = wppe_settings();
+	if ( 'category' !== $s['action'] || 'yes' !== $s['cat_hide'] ) {
+		return $ids;
+	}
+	$base = (int) $s['category'];
+	if ( $base && term_exists( $base, 'category' ) ) {
+		$ids = array_map( 'intval', wppe_category_in_all_languages( $base ) );
+	}
+	return $ids;
+}
+
+/** Only on the public site (incl. its AJAX/REST loaders), never in wp-admin, cron or editors. */
+function wppe_hiding_applies_here() {
+	if ( wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+		return false;
+	}
+	if ( wp_doing_ajax() ) {
+		$ref = wp_get_referer();
+		return ! ( $ref && 0 === strpos( $ref, admin_url() ) );
+	}
+	if ( is_admin() ) {
+		return false;
+	}
+	if ( defined( 'REST_REQUEST' ) && REST_REQUEST && isset( $_GET['context'] ) && 'edit' === $_GET['context'] ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only check.
+		return false; // Block editor & other admin tools.
+	}
+	return true;
+}
+
+/** Does the query cover a post type the plugin handles that uses categories? */
+function wppe_query_covers_hidden_types( $q ) {
+	$types = array_values( array_filter( wppe_post_types(), function ( $pt ) {
+		return is_object_in_taxonomy( $pt, 'category' );
+	} ) );
+	if ( ! $types ) {
+		return false;
+	}
+	$pt = $q->get( 'post_type' );
+	if ( empty( $pt ) ) {
+		$pt = ( $q->is_tax() || $q->is_category() || $q->is_tag() || $q->is_search() ) ? 'any' : 'post';
+	}
+	if ( 'any' === $pt ) {
+		return true;
+	}
+	return (bool) array_intersect( (array) $pt, $types );
+}
+
+/** Does the query ask for the expiry category on purpose? Then it shows its posts. */
+function wppe_query_targets_categories( $q, $ids ) {
+	$terms = array();
+	foreach ( $ids as $id ) {
+		$t = get_term( $id, 'category' );
+		if ( $t && ! is_wp_error( $t ) ) {
+			$terms[] = $t;
+		}
+	}
+	$match = function ( $value, $field ) use ( $terms ) {
+		foreach ( $terms as $t ) {
+			switch ( $field ) {
+				case 'slug':
+					if ( (string) $value === $t->slug ) {
+						return true;
+					}
+					break;
+				case 'name':
+					if ( (string) $value === $t->name ) {
+						return true;
+					}
+					break;
+				case 'term_taxonomy_id':
+					if ( (int) $value === (int) $t->term_taxonomy_id ) {
+						return true;
+					}
+					break;
+				default:
+					if ( (int) $value === (int) $t->term_id ) {
+						return true;
+					}
+			}
+		}
+		return false;
+	};
+
+	foreach ( array( 'cat', 'category__in', 'category__and' ) as $key ) {
+		$val = $q->get( $key );
+		$val = is_array( $val ) ? $val : explode( ',', (string) $val );
+		foreach ( $val as $v ) {
+			if ( (int) $v > 0 && $match( (int) $v, 'term_id' ) ) {
+				return true;
+			}
+		}
+	}
+	$name = (string) $q->get( 'category_name' );
+	if ( '' !== $name ) {
+		foreach ( preg_split( '/[,+]/', $name ) as $part ) {
+			$part  = trim( $part, '/ ' );
+			$slugs = explode( '/', $part );
+			if ( $match( end( $slugs ), 'slug' ) ) {
+				return true;
+			}
+		}
+	}
+
+	$walk = function ( $tax ) use ( &$walk, $match ) {
+		foreach ( (array) $tax as $key => $clause ) {
+			if ( 'relation' === $key || ! is_array( $clause ) ) {
+				continue;
+			}
+			if ( ! isset( $clause['taxonomy'] ) ) {
+				if ( $walk( $clause ) ) {
+					return true;
+				}
+				continue;
+			}
+			$op = strtoupper( $clause['operator'] ?? 'IN' );
+			if ( 'category' !== $clause['taxonomy'] || ! in_array( $op, array( 'IN', 'AND' ), true ) ) {
+				continue;
+			}
+			$field = $clause['field'] ?? 'term_id';
+			foreach ( (array) ( $clause['terms'] ?? array() ) as $v ) {
+				if ( $match( $v, $field ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	return $walk( $q->get( 'tax_query' ) );
+}
+
+add_action( 'pre_get_posts', function ( $q ) {
+	if ( $q->is_singular() || $q->get( 'wppe_include_expired' ) || ! wppe_hiding_applies_here() ) {
+		return;
+	}
+	$ids = wppe_hidden_category_ids();
+	if ( ! $ids || ! wppe_query_covers_hidden_types( $q ) || wppe_query_targets_categories( $q, $ids ) ) {
+		return;
+	}
+	$clause = array(
+		'taxonomy'         => 'category',
+		'field'            => 'term_id',
+		'terms'            => $ids,
+		'operator'         => 'NOT IN',
+		'include_children' => false,
+	);
+	$tax = $q->get( 'tax_query' );
+	$q->set( 'tax_query', ( is_array( $tax ) && $tax ) ? array( 'relation' => 'AND', $tax, $clause ) : array( $clause ) );
+} );
+
+// Previous / next post links skip expired posts too.
+foreach ( array( 'get_previous_post_excluded_terms', 'get_next_post_excluded_terms' ) as $wppe_hook ) {
+	add_filter( $wppe_hook, function ( $excluded ) {
+		$ids = wppe_hiding_applies_here() ? wppe_hidden_category_ids() : array();
+		if ( ! $ids ) {
+			return $excluded;
+		}
+		return array_values( array_unique( array_merge( wp_parse_id_list( $excluded ), $ids ) ) );
+	} );
+}
+unset( $wppe_hook );
+
+/* ===========================================================================
  * Expired posts on the front end: redirect + "post-expired" body class
  * ======================================================================== */
 
@@ -975,6 +1150,7 @@ function wppe_sanitize_settings( $input ) {
 	$out['action'] = in_array( $action, WPPE_ACTIONS, true ) ? $action : 'draft';
 
 	$out['category'] = absint( $input['category'] ?? 0 );
+	$out['cat_hide'] = ( isset( $input['cat_hide'] ) && 'no' === $input['cat_hide'] ) ? 'no' : 'yes';
 
 	$cd_auto           = sanitize_key( $input['cd_auto'] ?? 'none' );
 	$out['cd_auto']    = in_array( $cd_auto, array( 'none', 'before', 'after' ), true ) ? $cd_auto : 'none';
@@ -1066,6 +1242,9 @@ function wppe_render_settings_page() {
 								) );
 								?>
 								<p class="description">With WPML, translated posts get the translated version of this category where one exists; otherwise this one.</p>
+								<input type="hidden" name="<?php echo esc_attr( $name ); ?>[cat_hide]" value="no">
+								<label style="display:block;margin-top:8px"><input type="checkbox" name="<?php echo esc_attr( $name ); ?>[cat_hide]" value="yes" <?php checked( $s['cat_hide'], 'yes' ); ?>> <strong>Hide this category's posts from lists</strong> — sliders, post grids/loops, the blog, archives, search, widgets and RSS feeds</label>
+								<p class="description" style="margin-left:24px">Visitors can still open each post by its link. A list that asks for this category on purpose (its own category page, or a loop/grid filtered to it) still shows them.</p>
 							</div>
 						</fieldset>
 					</td>

@@ -4,6 +4,7 @@ WordPress plugin by **WP Pro Design**. Give posts an expiry date & time; when it
 
 - Set the expiry on the edit screen, in **Quick Edit**, and see it in an **Expires** column.
 - After expiry: **Draft**, **Private**, **Trash**, or **move to a category** (all other categories removed, post stays published).
+  With *move to a category*, those posts can be hidden from all lists, sliders and feeds while staying reachable by link.
 - **Redirect after expiry**, set per post on the edit screen: pick a published page or a custom URL. Works on top of the action above (302 redirect).
 - Adds a **`post-expired` body class** to expired posts' pages.
 - Choose which **post types** it applies to.

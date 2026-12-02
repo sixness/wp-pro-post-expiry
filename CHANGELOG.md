@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.6.0 — 2026-12-02
+- "Move to category": new option (on by default) to hide that category's posts from every list on the site — sliders, post grids/loops, the blog, archives, search, widgets, RSS feeds and previous/next links. The posts stay reachable by their own link, and lists that ask for that category on purpose (its category page, or a loop filtered to it) still show them.
+- Developers can bypass it for one query with `'wppe_include_expired' => true`.
+
 ## 1.5.0 — 2026-11-23
 - Redirect is now set per post only (Post Expiry box on the edit screen): "No redirect", a published page, or a custom URL. The Redirect section was removed from Settings.
 - Redirects are 302 (temporary). Developers can switch to 301 with the `wppe_redirect_status` filter.
