@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       WP Pro Post Expiry
  * Description:       Give posts an expiry date & time (edit screen, list column and Quick Edit). When a post expires it is switched to Draft, Private, moved to Trash, or moved into a chosen category — optionally together with all its WPML translations. Can redirect visitors from expired posts to a page of your choice and adds a "post-expired" body class. Includes a live countdown ([wppe_countdown] shortcode or automatic).
- * Version:           1.6.0
- * Last Updated:      2026-11-23
+ * Version:           1.6.1
+ * Last Updated:      2026-12-02
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            WP Pro Design
@@ -17,9 +17,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'WPPE_VERSION', '1.6.0' );
+define( 'WPPE_VERSION', '1.6.1' );
 define( 'WPPE_GITHUB_REPO', 'sixness/wp-pro-post-expiry' );
-define( 'WPPE_UPDATED', '2026-11-23' );
+define( 'WPPE_UPDATED', '2026-12-02' );
 define( 'WPPE_OPTION', 'wppe_settings' );
 define( 'WPPE_META_KEY', '_wppe_expiry_datetime' );
 define( 'WPPE_REDIRECT_META', '_wppe_redirect_url' ); // Per-post custom redirect URL (optional).
@@ -817,23 +817,72 @@ function wppe_query_targets_categories( $q, $ids ) {
 	return $walk( $q->get( 'tax_query' ) );
 }
 
+/**
+ * IDs of every post in the hidden categories, in all languages.
+ *
+ * Read straight from the term tables so WPML cannot get in the way: WPML maps the
+ * term IDs of a tax_query to the current language, and when the expiry category has
+ * no translation (or a post is shown as an untranslated fallback) a category-based
+ * NOT IN clause stops matching and expired posts reappear on /th/, /de/ etc.
+ */
+function wppe_hidden_post_ids() {
+	static $ids = null;
+	if ( null !== $ids ) {
+		return $ids;
+	}
+	$terms = wppe_hidden_category_ids();
+	if ( ! $terms ) {
+		return $ids = array();
+	}
+	$key    = 'wppe_hidden_post_ids';
+	$cached = get_transient( $key );
+	if ( is_array( $cached ) && isset( $cached['terms'], $cached['ids'] ) && $cached['terms'] === $terms ) {
+		return $ids = $cached['ids'];
+	}
+	global $wpdb;
+	$in  = implode( ',', array_map( 'intval', $terms ) );
+	$ids = array_map( 'intval', $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- cached below.
+		"SELECT DISTINCT tr.object_id FROM {$wpdb->term_relationships} tr
+		 INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id
+		 WHERE tt.taxonomy = 'category' AND tt.term_id IN ({$in})" // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- integers only.
+	) );
+	set_transient( $key, array( 'terms' => $terms, 'ids' => $ids ), HOUR_IN_SECONDS );
+	return $ids;
+}
+
+/** Forget the cached list whenever a post's categories change (expiry, manual edits, deletes). */
+function wppe_flush_hidden_post_ids() {
+	delete_transient( 'wppe_hidden_post_ids' );
+}
+add_action( 'set_object_terms', function ( $object_id, $terms, $tt_ids, $taxonomy ) {
+	if ( 'category' === $taxonomy ) {
+		wppe_flush_hidden_post_ids();
+	}
+}, 10, 4 );
+add_action( 'deleted_term_relationships', 'wppe_flush_hidden_post_ids' );
+add_action( 'update_option_' . WPPE_OPTION, 'wppe_flush_hidden_post_ids' );
+
 add_action( 'pre_get_posts', function ( $q ) {
 	if ( $q->is_singular() || $q->get( 'wppe_include_expired' ) || ! wppe_hiding_applies_here() ) {
 		return;
 	}
-	$ids = wppe_hidden_category_ids();
-	if ( ! $ids || ! wppe_query_covers_hidden_types( $q ) || wppe_query_targets_categories( $q, $ids ) ) {
+	$terms = wppe_hidden_category_ids();
+	if ( ! $terms || ! wppe_query_covers_hidden_types( $q ) || wppe_query_targets_categories( $q, $terms ) ) {
 		return;
 	}
-	$clause = array(
-		'taxonomy'         => 'category',
-		'field'            => 'term_id',
-		'terms'            => $ids,
-		'operator'         => 'NOT IN',
-		'include_children' => false,
-	);
-	$tax = $q->get( 'tax_query' );
-	$q->set( 'tax_query', ( is_array( $tax ) && $tax ) ? array( 'relation' => 'AND', $tax, $clause ) : array( $clause ) );
+	$ids = wppe_hidden_post_ids();
+	if ( ! $ids ) {
+		return;
+	}
+	// WP_Query ignores post__not_in when post__in is set, so trim post__in instead.
+	$post_in = array_filter( array_map( 'intval', (array) $q->get( 'post__in' ) ) );
+	if ( $post_in ) {
+		$left = array_values( array_diff( $post_in, $ids ) );
+		$q->set( 'post__in', $left ? $left : array( 0 ) );
+		return;
+	}
+	$not_in = array_map( 'intval', (array) $q->get( 'post__not_in' ) );
+	$q->set( 'post__not_in', array_values( array_unique( array_merge( $not_in, $ids ) ) ) );
 } );
 
 // Previous / next post links skip expired posts too.

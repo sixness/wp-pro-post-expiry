@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.1 — 2026-12-02
+- Fix (WPML): expired posts could still show in sliders and post lists on other languages (e.g. /th/), most often when the post or the expiry category has no translation and WPML shows the original as a fallback. Hiding now excludes the posts by ID, read straight from the database in every language, so WPML's term-ID mapping no longer cancels it. The list refreshes itself whenever a post's categories change.
+
 ## 1.6.0 — 2026-12-02
 - "Move to category": new option (on by default) to hide that category's posts from every list on the site — sliders, post grids/loops, the blog, archives, search, widgets, RSS feeds and previous/next links. The posts stay reachable by their own link, and lists that ask for that category on purpose (its category page, or a loop filtered to it) still show them.
 - Developers can bypass it for one query with `'wppe_include_expired' => true`.
